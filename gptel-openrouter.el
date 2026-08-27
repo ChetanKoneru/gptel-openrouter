@@ -45,6 +45,14 @@
   "Models available before the first catalog download succeeds."
   :type '(repeat sexp))
 
+(defcustom gptel-openrouter-claude-request-params nil
+  "Extra request parameters for OpenRouter Anthropic Claude models.
+
+When non-nil, these parameters are added to every model whose ID starts
+with \"anthropic/claude-\".  This is useful for enforcing an OpenRouter
+provider-routing policy for Claude without affecting other models."
+  :type '(choice (const :tag "None" nil) sexp))
+
 (defcustom gptel-openrouter-mime-types
   '((image . ("image/png" "image/jpeg" "image/webp" "image/gif"))
     (file . ("application/pdf"))
@@ -69,6 +77,9 @@
          (parameters (plist-get model :supported_parameters))
          (pricing (plist-get model :pricing))
          (modalities '(image file audio video))
+         (request-params
+          (and (string-prefix-p "anthropic/claude-" id)
+               gptel-openrouter-claude-request-params))
          capabilities mime-types)
     (dolist (modality modalities)
       (when (member (symbol-name modality) inputs)
@@ -104,7 +115,8 @@
       :output-cost ,(* 1000000
                        (string-to-number
                         (or (plist-get pricing :completion) "0")))
-      :cutoff-date ,(plist-get model :knowledge_cutoff))))
+      :cutoff-date ,(plist-get model :knowledge_cutoff)
+      :request-params ,request-params)))
 
 (defun gptel-openrouter--read-response-buffer ()
   "Read an OpenRouter models response from the current buffer."
