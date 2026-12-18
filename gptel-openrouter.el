@@ -13,6 +13,11 @@
 ;;           :key (getenv "OPENROUTER_API_KEY")
 ;;           :stream t))
 ;;   (gptel-openrouter-auto-refresh-mode 1)
+;;
+;; An existing OpenRouter backend made with `gptel-make-openai' can be
+;; reused instead of creating one with `gptel-openrouter-make-backend':
+;;
+;;   (gptel-openrouter-register-backend gptel-backend)
 
 ;;; Code:
 
@@ -68,14 +73,98 @@ provider-routing policy for Claude without affecting other models."
 (defvar gptel-openrouter--refresh-timer nil)
 (defvar gptel-openrouter--refreshing nil)
 
-(defun gptel-openrouter--model-spec (model)
-  "Convert an OpenRouter API MODEL plist to a gptel model spec."
+(defun gptel-openrouter--price-per-million (pricing key)
+  "Return PRICING's KEY price in US dollars per million tokens.
+Return nil when the price is missing or negative.  OpenRouter uses
+negative prices for routers, such as `openrouter/auto', that have no
+fixed price of their own."
+  (let ((value (plist-get pricing key)))
+    (when value
+      (let ((price (if (numberp value)
+                       value
+                     (string-to-number (format "%s" value)))))
+        (when (>= price 0)
+          (* 1000000 price))))))
+
+(defun gptel-openrouter--variant-id-p (id)
+  "Return non-nil if ID has an OpenRouter variant suffix, like \":free\"."
+  (and (stringp id)
+       (string-match-p ":[^/]+\\'" id)))
+
+(defun gptel-openrouter--base-id (id)
+  "Return ID without an OpenRouter variant suffix."
+  (if (and (stringp id) (string-match "\\`\\(.*\\):[^/]+\\'" id))
+      (match-string 1 id)
+    id))
+
+(defun gptel-openrouter--base-pricing (models)
+  "Return a hash table of base pricing from MODELS.
+Entries are keyed by both canonical slug and model ID, so variant
+models like `anthropic/claude-sonnet-5.5:batch' can be compared with
+their undiscounted base model."
+  (let ((table (make-hash-table :test #'equal)))
+    (dolist (model models)
+      (let ((pricing (plist-get model :pricing)))
+        (unless (gptel-openrouter--variant-id-p (plist-get model :id))
+          (when-let* ((slug (plist-get model :canonical_slug)))
+            (puthash slug pricing table))
+          (when-let* ((id (plist-get model :id)))
+            (puthash id pricing table)))))
+    table))
+
+(defun gptel-openrouter--free-p (model)
+  "Return non-nil if MODEL costs nothing for input, output, and requests."
+  (let* ((pricing (plist-get model :pricing))
+         (prompt (gptel-openrouter--price-per-million pricing :prompt))
+         (completion (gptel-openrouter--price-per-million pricing :completion))
+         (request (gptel-openrouter--price-per-million pricing :request)))
+    (and prompt completion (zerop prompt) (zerop completion)
+         (or (null request) (zerop request)))))
+
+(defun gptel-openrouter--discount (model base-pricing)
+  "Return the fraction off the base price for MODEL, or nil.
+BASE-PRICING is the hash table from `gptel-openrouter--base-pricing'."
+  (let* ((pricing (plist-get model :pricing))
+         (base (or (gethash (plist-get model :canonical_slug) base-pricing)
+                   (gethash (gptel-openrouter--base-id (plist-get model :id))
+                            base-pricing)))
+         (ratios
+          (delq nil
+                (mapcar
+                 (lambda (key)
+                   (let ((price (gptel-openrouter--price-per-million
+                                 pricing key))
+                         (base-price (gptel-openrouter--price-per-million
+                                      base key)))
+                     (and price base-price (> base-price 0)
+                          (/ price (float base-price)))))
+                 '(:prompt :completion)))))
+    (when ratios
+      (let ((ratio (/ (apply #'+ ratios) (length ratios))))
+        (when (< ratio 0.999)
+          (- 1 ratio))))))
+
+(defun gptel-openrouter--price-label (free discount)
+  "Return a short price label for FREE or DISCOUNT, or nil."
+  (cond (free "[free]")
+        ((and discount (>= discount 0.01))
+         (format "[%d%% off]" (round (* 100 discount))))
+        (discount "[discounted]")))
+
+(defun gptel-openrouter--model-spec (model &optional base-pricing)
+  "Convert an OpenRouter API MODEL plist to a gptel model spec.
+BASE-PRICING is the hash table from `gptel-openrouter--base-pricing'."
   (let* ((id (plist-get model :id))
          (architecture (plist-get model :architecture))
          (inputs (plist-get architecture :input_modalities))
          (outputs (plist-get architecture :output_modalities))
          (parameters (plist-get model :supported_parameters))
          (pricing (plist-get model :pricing))
+         (description (plist-get model :description))
+         (free (gptel-openrouter--free-p model))
+         (discount (unless free
+                     (gptel-openrouter--discount model base-pricing)))
+         (label (gptel-openrouter--price-label free discount))
          (modalities '(image file audio video))
          (request-params
           (and (string-prefix-p "anthropic/claude-" id)
@@ -103,18 +192,19 @@ provider-routing policy for Claude without affecting other models."
       (push 'cache capabilities))
     (when (member "image" inputs) (push 'url capabilities))
     `(,(intern id)
-      :description ,(plist-get model :description)
+      :description ,(if label
+                        (concat label (if description (concat " " description) ""))
+                      description)
       :capabilities ,(nreverse capabilities)
       :input-modalities ,inputs
       :output-modalities ,outputs
       :mime-types ,mime-types
       :context-window ,(when-let* ((context (plist-get model :context_length)))
                          (/ context 1000.0))
-      :input-cost ,(* 1000000
-                      (string-to-number (or (plist-get pricing :prompt) "0")))
-      :output-cost ,(* 1000000
-                       (string-to-number
-                        (or (plist-get pricing :completion) "0")))
+      :input-cost ,(gptel-openrouter--price-per-million pricing :prompt)
+      :output-cost ,(gptel-openrouter--price-per-million pricing :completion)
+      :free ,free
+      :discount ,discount
       :cutoff-date ,(plist-get model :knowledge_cutoff)
       :request-params ,request-params)))
 
@@ -129,7 +219,10 @@ provider-routing policy for Claude without affecting other models."
                                 (stringp (plist-get model :id)))
                               models))
       (error "Invalid OpenRouter models response"))
-    (mapcar #'gptel-openrouter--model-spec models)))
+    (let ((base-pricing (gptel-openrouter--base-pricing models)))
+      (mapcar (lambda (model)
+                (gptel-openrouter--model-spec model base-pricing))
+              models))))
 
 (defun gptel-openrouter--read-cache ()
   "Read and convert the cached OpenRouter model catalog."
@@ -151,11 +244,53 @@ provider-routing policy for Claude without affecting other models."
                 gptel-openrouter-fallback-models))))
 
 (defun gptel-openrouter--install-models (model-specs)
-  "Install MODEL-SPECS into every backend made by this package."
+  "Install MODEL-SPECS into every backend registered with this package."
   (setq gptel-openrouter-model-specs model-specs)
   (let ((models (gptel--process-models model-specs)))
     (dolist (backend gptel-openrouter--backends)
       (setf (gptel-backend-models backend) models))))
+
+(defun gptel-openrouter--catalog-ready-p ()
+  "Return non-nil when downloaded model specifications are available."
+  (and (or gptel-openrouter-model-specs
+           (file-readable-p gptel-openrouter-cache-file))
+       (not (equal gptel-openrouter-model-specs
+                   gptel-openrouter-fallback-models))))
+
+(defun gptel-openrouter--openrouter-backend-p (backend)
+  "Return non-nil if BACKEND sends requests to OpenRouter."
+  (and (gptel-backend-p backend)
+       (stringp (gptel-backend-host backend))
+       (string-match-p "openrouter\\.ai\\'" (gptel-backend-host backend))))
+
+;;;###autoload
+(defun gptel-openrouter-register-backend (&optional backend)
+  "Manage the model list of BACKEND, defaulting to `gptel-backend'.
+BACKEND must be an OpenRouter backend, so other gptel backends are
+never modified.  It keeps its own host, endpoint, key, stream, and
+request settings; only its models are updated from the OpenRouter
+catalog.  Use this to reuse a backend created with `gptel-make-openai'
+instead of `gptel-openrouter-make-backend'."
+  (interactive)
+  (let ((backend (or backend gptel-backend)))
+    (unless (gptel-backend-p backend)
+      (user-error "Not a gptel backend: %S" backend))
+    (unless (gptel-openrouter--openrouter-backend-p backend)
+      (user-error "Backend %s does not use OpenRouter (host: %s)"
+                  (gptel-backend-name backend)
+                  (gptel-backend-host backend)))
+    (cl-pushnew backend gptel-openrouter--backends :test #'eq)
+    (when (gptel-openrouter--catalog-ready-p)
+      (setf (gptel-backend-models backend)
+            (gptel--process-models (gptel-openrouter--models))))
+    backend))
+
+(defun gptel-openrouter--register-known-backends ()
+  "Register existing OpenRouter backends for catalog updates."
+  (dolist (entry gptel--known-backends)
+    (let ((backend (cdr entry)))
+      (when (gptel-openrouter--openrouter-backend-p backend)
+        (gptel-openrouter-register-backend backend)))))
 
 (defun gptel-openrouter--refresh-callback (status quiet)
   "Handle an OpenRouter response with URL STATUS.
@@ -223,6 +358,7 @@ With optional QUIET, suppress the success message."
     (cancel-timer gptel-openrouter--refresh-timer))
   (setq gptel-openrouter--refresh-timer nil)
   (when gptel-openrouter-auto-refresh-mode
+    (gptel-openrouter--register-known-backends)
     (setq gptel-openrouter--refresh-timer
           (run-at-time (if (gptel-openrouter--cache-stale-p)
                            2 gptel-openrouter-refresh-interval)
@@ -236,14 +372,12 @@ ARGS are keyword arguments accepted by `gptel-make-openai', such as
 `:key', `:stream', and `:request-params'.  The host, endpoint, and
 models are supplied by this package."
   (declare (indent 1))
-  (let ((backend
-         (apply #'gptel-make-openai name
-                :host "openrouter.ai"
-                :endpoint "/api/v1/chat/completions"
-                :models (gptel-openrouter--models)
-                args)))
-    (cl-pushnew backend gptel-openrouter--backends :test #'eq)
-    backend))
+  (gptel-openrouter-register-backend
+   (apply #'gptel-make-openai name
+          :host "openrouter.ai"
+          :endpoint "/api/v1/chat/completions"
+          :models (gptel-openrouter--models)
+          args)))
 
 (provide 'gptel-openrouter)
 ;;; gptel-openrouter.el ends here
