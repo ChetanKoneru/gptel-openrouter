@@ -7,7 +7,8 @@ It caches the catalog locally and refreshes it asynchronously, so starting
 Emacs and opening the model selector never wait for the network. It maps API
 metadata to gptel model properties, including:
 
-- Input and output price per million tokens
+- Input and output price per million tokens (shown by gptel's model selector)
+- `[free]` and `[N% off]` labels for free and discounted model variants
 - Context window and knowledge cutoff
 - Reasoning, tool-use, JSON, and prompt-cache capabilities
 - Image, PDF, audio, and video capability metadata
@@ -56,6 +57,73 @@ Multiple OpenRouter backends share the catalog and update together:
   :stream t
   :request-params '(:reasoning (:effort "xhigh")))
 ```
+
+Only one backend is active at a time. `gptel-backend` selects the
+backend used for requests, and `gptel-model` must name one of its
+models. With several backends defined, switch explicitly:
+
+```elisp
+;; Pick the OpenRouter backend explicitly
+(setq gptel-backend (gptel-get-backend "OpenRouter"))
+
+;; Then subscribe it to catalog updates
+(gptel-openrouter-register-backend gptel-backend)
+
+;; And choose a model belonging to it
+(setq gptel-model 'openrouter/free)
+```
+
+If several OpenRouter backends exist, register each one:
+
+```elisp
+(gptel-openrouter-register-backend (gptel-get-backend "OpenRouter"))
+(gptel-openrouter-register-backend (gptel-get-backend "OpenRouter: xhigh effort"))
+```
+
+You can also pick the active backend and model from `M-x gptel-menu`
+(the `-m` key).
+
+### Reusing an existing backend
+
+You do not have to create the backend with
+`gptel-openrouter-make-backend`. Any OpenRouter backend made with
+`gptel-make-openai` can be registered instead. Its host, endpoint, key,
+stream, and request settings are left alone; only its model list is
+managed by this package:
+
+```elisp
+(setq gptel-backend
+      (gptel-make-openai "OpenRouter"
+        :host "openrouter.ai"
+        :endpoint "/api/v1/chat/completions"
+        :stream t
+        :key (auth-source-pick-first-password :host "openrouter.ai")))
+
+(gptel-openrouter-register-backend gptel-backend)
+(gptel-openrouter-auto-refresh-mode 1)
+```
+
+`gptel-openrouter-register-backend` only accepts backends whose host
+is `openrouter.ai`; it signals an error for any other backend, so it
+cannot overwrite a non-OpenRouter backend's model list. It registers
+exactly the backend you pass (by default `gptel-backend`) and does not
+change which backend is active.
+
+Enabling `gptel-openrouter-auto-refresh-mode` also registers every
+existing backend whose host is `openrouter.ai`, so the explicit
+`gptel-openrouter-register-backend` call is optional when the mode is
+on. Other backends are left alone. Registration replaces the backend's
+`:models` list with the catalog. Until a catalog is cached or
+downloaded, its existing model list is kept.
+
+Prices come from OpenRouter's per-token pricing and are converted to
+dollars per million tokens. A model whose input, output, and
+per-request prices are all zero is labelled `[free]`. Variants priced
+below their base model (for example `:batch`) are labelled with the
+percentage off, such as `[50% off]`. The same information is available
+as the `:free` and `:discount` properties of the model symbol. Routers
+without a fixed price of their own, such as `openrouter/auto`, have no
+price displayed.
 
 ## Customization
 
