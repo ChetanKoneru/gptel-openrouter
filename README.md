@@ -104,6 +104,16 @@ managed by this package:
 (gptel-openrouter-auto-refresh-mode 1)
 ```
 
+Register the backend after creating it. Calling
+`gptel-openrouter-register-backend` also starts an asynchronous catalog
+refresh when the cache is missing or stale, and updated models are
+installed into every OpenRouter backend known to gptel.
+
+If `use-package-always-defer` is non-nil, a plain `use-package` form with
+`:config (gptel-openrouter-register-backend ...)` never loads the package,
+so its configuration never runs. Add `:demand t` to the form or call
+`gptel-openrouter-register-backend` outside the deferred `:config` block.
+
 `gptel-openrouter-register-backend` only accepts backends whose host
 is `openrouter.ai`; it signals an error for any other backend, so it
 cannot overwrite a non-OpenRouter backend's model list. It registers
