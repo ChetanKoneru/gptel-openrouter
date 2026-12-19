@@ -66,14 +66,15 @@ models. With several backends defined, switch explicitly:
 ;; Pick the OpenRouter backend explicitly
 (setq gptel-backend (gptel-get-backend "OpenRouter"))
 
-;; Then subscribe it to catalog updates
-(gptel-openrouter-register-backend gptel-backend)
-
 ;; And choose a model belonging to it
 (setq gptel-model 'openrouter/free)
 ```
 
-If several OpenRouter backends exist, register each one:
+Backends created with `gptel-openrouter-make-backend` are already
+registered, so catalog updates reach them automatically. If instead
+you created OpenRouter backends with `gptel-make-openai` (see
+[Reusing an existing backend](#reusing-an-existing-backend)), call
+`gptel-openrouter-register-backend` on each one:
 
 ```elisp
 (gptel-openrouter-register-backend (gptel-get-backend "OpenRouter"))
@@ -124,6 +125,10 @@ percentage off, such as `[50% off]`. The same information is available
 as the `:free` and `:discount` properties of the model symbol. Routers
 without a fixed price of their own, such as `openrouter/auto`, have no
 price displayed.
+
+The model selector also matches hidden price words, so searching the
+completion candidates for `free` finds free models and searching for
+`discount` (or `off`) finds discounted models.
 
 ## Customization
 
