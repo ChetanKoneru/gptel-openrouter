@@ -376,11 +376,21 @@ BASE-PRICING is the hash table from `gptel-openrouter--base-pricing'."
       gptel-openrouter-fallback-models))
 
 (defun gptel-openrouter--install-models (model-specs)
-  "Install MODEL-SPECS into every backend registered with this package."
+  "Install MODEL-SPECS into every OpenRouter backend known to gptel.
+This includes backends registered with this package as well as any
+OpenRouter backend currently in `gptel--known-backends' or bound to
+`gptel-backend', so replacing a backend under the same name does not
+leave it with a stale model list."
   (setq gptel-openrouter-model-specs model-specs)
-  (let ((models (gptel--process-models model-specs)))
-    (dolist (backend gptel-openrouter--backends)
-      (setf (gptel-backend-models backend) models))))
+  (let ((models (gptel--process-models model-specs))
+        (seen (make-hash-table :test #'eq)))
+    (dolist (backend (append gptel-openrouter--backends
+                             (mapcar #'cdr gptel--known-backends)
+                             (and (boundp 'gptel-backend) (list gptel-backend))))
+      (when (and (gptel-openrouter--openrouter-backend-p backend)
+                 (not (gethash backend seen)))
+        (puthash backend t seen)
+        (setf (gptel-backend-models backend) models)))))
 
 (defun gptel-openrouter--openrouter-backend-p (backend)
   "Return non-nil if BACKEND sends requests to OpenRouter."
@@ -394,7 +404,8 @@ BASE-PRICING is the hash table from `gptel-openrouter--base-pricing'."
 BACKEND must be an OpenRouter backend, so other gptel backends are
 never modified.  It keeps its own host, endpoint, key, stream, and
 request settings; only its models are updated from the OpenRouter
-catalog.  Use this to reuse a backend created with `gptel-make-openai'
+catalog.  If the catalog is missing or stale, start an asynchronous
+refresh.  Use this to reuse a backend created with `gptel-make-openai'
 instead of `gptel-openrouter-make-backend'."
   (interactive)
   (let ((backend (or backend gptel-backend)))
@@ -406,8 +417,9 @@ instead of `gptel-openrouter-make-backend'."
                   (gptel-backend-host backend)))
     (cl-pushnew backend gptel-openrouter--backends :test #'eq)
     (when-let* ((model-specs (gptel-openrouter--catalog-specs)))
-      (setf (gptel-backend-models backend)
-            (gptel--process-models model-specs)))
+      (gptel-openrouter--install-models model-specs))
+    (when (gptel-openrouter--cache-stale-p)
+      (gptel-openrouter-refresh-models 'quiet))
     backend))
 
 (defun gptel-openrouter--register-known-backends ()
